@@ -22,11 +22,16 @@ new Env('聚宽社区每日签到')
   BROWSER_CDP_LAUNCH_RETRIES=cdp启动重试次数，默认 4 次
   BROWSER_CHROMIUM_ARGS=额外启动参数，空格分隔，追加在默认参数之后 # 可选
   BROWSER_USE_CDP_PROFILE=0 # 可选，关闭 CDP 专用 profile，改用浏览器默认配置以复用已有登录态（默认 1）
+  JOINQUANT_PROFILE_MAX_AGE_DAYS=7 # 可选，账号 profile 超过 N 天未使用则自动清理（0 表示禁用清理，默认 7）
   IN_DOCKER=1 # 是否在docker容器中运行，可选，默认自动识别
   DEBUG_MODE=1 # 可选，开启后写入调试日志、全流程页面截图与验证码调试图（默认关闭不落盘图片）
+
+多账号登录态：
+  CDP 专用 profile 模式下每个账号使用独立的 user-data-dir 子目录，登录态持久化到磁盘，
+  账号之间互不干扰；超过 JOINQUANT_PROFILE_MAX_AGE_DAYS 天未使用的账号目录会自动清理。
 """
 
-import time, random, sys, os, subprocess, pathlib, base64, shutil, re
+import time, random, sys, os, subprocess, pathlib, base64, shutil, re, hashlib
 import numpy as np
 import cv2
 from playwright.sync_api import sync_playwright
@@ -58,6 +63,13 @@ LOG_FILE = os.path.join(
 USE_CDP_PROFILE = (os.environ.get("BROWSER_USE_CDP_PROFILE") or "1").strip().lower() in ("1", "true", "yes")
 # 青龙 / Docker：CDP 专用 profile 目录名（用于 pgrep 精确匹配本脚本启动的浏览器）
 JOINQUANT_PROFILE_ROOT = "JoinQuantCDP"
+# 多账号：每个账号独立持久化 profile，登录态跨天保留且账号之间互不干扰
+ACCOUNT_PROFILE_ENABLED = USE_CDP_PROFILE
+# 账号 profile 目录清理阈值：超过 N 天未使用则删除（0 表示禁用清理）
+try:
+    PROFILE_MAX_AGE_DAYS = max(0, int((os.environ.get("JOINQUANT_PROFILE_MAX_AGE_DAYS") or "7").strip() or "7"))
+except ValueError:
+    PROFILE_MAX_AGE_DAYS = 7
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -73,15 +85,36 @@ def _is_docker_like():
     return pathlib.Path("/.dockerenv").exists()
 
 
-def default_joinquant_user_data(browser_name: str) -> str:
-    """本脚本专用 user-data-dir（与日常浏览器配置隔离，便于 pgrep 管理进程）。"""
-    slug = "edge" if browser_name == "Edge" else "chromium"
+def joinquant_profile_base() -> str:
+    """本脚本所有 profile 的根目录。"""
     if IS_WINDOWS:
-        base = os.path.expandvars(rf"%LOCALAPPDATA%\{JOINQUANT_PROFILE_ROOT}")
-        return os.path.join(base, slug)
+        return os.path.expandvars(rf"%LOCALAPPDATA%\{JOINQUANT_PROFILE_ROOT}")
     if IS_MAC:
-        return os.path.expanduser(f"~/Library/Application Support/{JOINQUANT_PROFILE_ROOT}/{slug}")
-    return os.path.expanduser(f"~/.config/{JOINQUANT_PROFILE_ROOT}/{slug}")
+        return os.path.expanduser(f"~/Library/Application Support/{JOINQUANT_PROFILE_ROOT}")
+    return os.path.expanduser(f"~/.config/{JOINQUANT_PROFILE_ROOT}")
+
+
+def default_joinquant_user_data(browser_name: str, account: str = None) -> str:
+    """本脚本专用 user-data-dir（与日常浏览器配置隔离，便于 pgrep 管理进程）。
+
+    account 非空时返回该账号专属子目录，实现登录态持久化与账号隔离。
+    """
+    slug = "edge" if browser_name == "Edge" else "chromium"
+    if account:
+        return os.path.join(joinquant_profile_base(), slug, "accounts", account)
+    return os.path.join(joinquant_profile_base(), slug)
+
+
+def account_slug(username: str) -> str:
+    """用户名转稳定且安全的目录名（hash 避免明文与非法字符）。"""
+    digest = hashlib.md5(username.encode("utf-8")).hexdigest()[:6]
+    safe = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", username).strip("_")[:24] or "user"
+    return f"{safe}_{digest}"
+
+
+def account_profile_dir(username: str) -> str:
+    """当前浏览器下某账号的独立 profile 路径。"""
+    return default_joinquant_user_data(BROWSER_NAME or "Chromium", account_slug(username))
 
 
 def _infer_browser_name_from_path(exe_path: str) -> str:
@@ -475,6 +508,121 @@ def kill_all_profile_browser_processes():
         time.sleep(1)
     except Exception:
         pass
+
+def kill_browser_on_cdp_port():
+    """结束所有占用本脚本 CDP 端口的浏览器进程（不论使用哪个 profile）。"""
+    if not BROWSER_EXE:
+        return
+    if IS_WINDOWS:
+        exe_name = _windows_process_image_name()
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/NH"],
+                capture_output=True, text=True, timeout=5
+            )
+            for line in result.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) < 2 or parts[0].lower() != exe_name.lower():
+                    continue
+                pid = parts[1]
+                try:
+                    cmd_r = subprocess.run(
+                        ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine", "/value"],
+                        capture_output=True, text=True, timeout=3
+                    )
+                    if f"--remote-debugging-port={CDP_PORT}" in cmd_r.stdout:
+                        subprocess.run(["taskkill", "/F", "/PID", pid], timeout=5)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    else:
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", f"remote-debugging-port={CDP_PORT}"],
+                capture_output=True, text=True, timeout=8
+            )
+            for pid in result.stdout.strip().splitlines():
+                pid = pid.strip()
+                if pid:
+                    try:
+                        subprocess.run(["kill", "-9", pid], timeout=5)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    time.sleep(1)
+
+def wait_cdp_port_free(timeout=15):
+    """等待 CDP 端口释放，确保下一账号可用新 profile 启动浏览器。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not is_cdp_available():
+            return True
+        time.sleep(0.5)
+    return not is_cdp_available()
+
+def touch_profile(profile_dir: str):
+    """记录 profile 最后使用时间，用于过期清理。"""
+    try:
+        os.makedirs(profile_dir, exist_ok=True)
+        with open(os.path.join(profile_dir, ".last_used"), "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except Exception:
+        pass
+
+def cleanup_stale_profiles(keep_slugs):
+    """清理超过 N 天未使用的账号 profile 目录（当前账号永不清理）。"""
+    if PROFILE_MAX_AGE_DAYS <= 0:
+        return
+    slug = "edge" if BROWSER_NAME == "Edge" else "chromium"
+    accounts_dir = os.path.join(joinquant_profile_base(), slug, "accounts")
+    if not os.path.isdir(accounts_dir):
+        return
+    cutoff = time.time() - PROFILE_MAX_AGE_DAYS * 86400
+    removed = 0
+    for name in os.listdir(accounts_dir):
+        if name in keep_slugs:
+            continue
+        path = os.path.join(accounts_dir, name)
+        if not os.path.isdir(path):
+            continue
+        ts_file = os.path.join(path, ".last_used")
+        try:
+            with open(ts_file, encoding="utf-8") as f:
+                last_used = int(f.read().strip())
+        except Exception:
+            try:
+                last_used = os.path.getmtime(path)
+            except Exception:
+                continue
+        if last_used < cutoff:
+            try:
+                shutil.rmtree(path)
+                removed += 1
+                log(f"  清理过期 profile: {name}（超过 {PROFILE_MAX_AGE_DAYS} 天未使用）")
+            except Exception as e:
+                log(f"  ⚠️ 清理 profile {name} 失败: {e}")
+    if removed:
+        log(f"  共清理 {removed} 个过期 profile")
+
+def close_browser_gracefully(browser, page):
+    """优雅关闭浏览器以把登录态刷新到 profile 目录，再兜底清理残留进程。"""
+    if browser is not None:
+        if page is not None:
+            try:
+                cdp = page.context.new_cdp_session(page)
+                cdp.send("Browser.close")
+            except Exception:
+                pass
+        try:
+            browser.close()
+        except Exception:
+            pass
+        # 等浏览器自行退出，避免强杀导致 Cookie 尚未写入磁盘
+        if wait_cdp_port_free(8):
+            return
+    kill_browser_on_cdp_port()
 
 def _chromium_launch_args(user_data_dir=None):
     args = [
@@ -1489,11 +1637,8 @@ def do_checkin(page):
     return checkin_ok
 
 def new_browser_session(browser):
-    """创建页面：专用 profile 用独立 context 隔离会话；默认 profile 复用默认 context 保留登录态。"""
-    if USE_CDP_PROFILE:
-        context = browser.new_context()
-        owns_context = True
-    elif browser.contexts:
+    """复用浏览器默认 context，使登录态写入 user-data-dir 持久化（跨天免登录）。"""
+    if browser.contexts:
         context = browser.contexts[0]
         owns_context = False
     else:
@@ -1516,7 +1661,7 @@ def close_browser_session(page, context, owns_context):
             pass
 
 def run_checkin():
-    global _used_env_browser, _env_warning
+    global _used_env_browser, _env_warning, BROWSER_USER_DATA_DIR
 
     # 清空旧日志
     with open(LOG_FILE, "w", encoding="utf-8") as f:
@@ -1547,28 +1692,55 @@ def run_checkin():
         log("❌ 未检测到可用的 Chromium 内核浏览器（可设置 BROWSER_CHROMIUM_EXE）")
         sys.exit(1)
 
-    log(f"浏览器 profile 模式: {'CDP 专用（独立会话）' if USE_CDP_PROFILE else '默认（复用已有登录态）'}")
-    if not launch_browser_with_cdp():
+    if ACCOUNT_PROFILE_ENABLED:
+        log("浏览器 profile 模式: CDP 专用 + 每账号独立 profile（登录态持久化，账号互不干扰）")
+        log(f"账号 profile 过期清理: {PROFILE_MAX_AGE_DAYS} 天未使用自动删除（0 表示禁用）")
+    else:
+        log(f"浏览器 profile 模式: {'CDP 专用（共享会话，登录态不落盘）' if USE_CDP_PROFILE else '默认（复用已有登录态）'}")
+
+    # 计算各账号 profile 路径，并清理长期未使用的目录
+    profile_dirs = {}
+    if ACCOUNT_PROFILE_ENABLED:
+        keep_slugs = set()
+        for username, _ in accounts:
+            slug = account_slug(username)
+            keep_slugs.add(slug)
+            profile_dirs[username] = account_profile_dir(username)
+        cleanup_stale_profiles(keep_slugs)
+
+    # 非独立 profile 模式沿用原有启动逻辑（只启动一次）
+    if not ACCOUNT_PROFILE_ENABLED and not launch_browser_with_cdp():
         log(f"❌ 无法启动/连接带 CDP 端口的 {BROWSER_NAME}")
         sys.exit(1)
 
+    results = []
     with sync_playwright() as p:
-        log(f"通过 CDP 连接 {BROWSER_NAME}（{CDP_URL}）...")
-        try:
-            browser = p.chromium.connect_over_cdp(CDP_URL)
-            log("✅ CDP 连接成功")
-        except Exception as e:
-            log(f"❌ CDP 连接失败: {e}")
-            sys.exit(1)
-
-        # 多账号循环签到
-        results = []
         for acc_idx, (username, password) in enumerate(accounts):
             log("")
             log(f"==================== 账号 [{acc_idx+1}/{len(accounts)}] {username} ====================")
 
+            browser = None
+            page = None
+            context = None
+            owns_context = False
             try:
-                # 专用 profile 每个账号独立 context 隔离会话；默认 profile 复用默认 context 保留登录态
+                if ACCOUNT_PROFILE_ENABLED:
+                    # 结束上一账号的浏览器，避免 CDP 端口被占用或串号
+                    kill_browser_on_cdp_port()
+                    wait_cdp_port_free()
+                    BROWSER_USER_DATA_DIR = profile_dirs[username]
+                    touch_profile(BROWSER_USER_DATA_DIR)
+                    log(f"  账号独立 profile: {BROWSER_USER_DATA_DIR}")
+                    if not launch_browser_with_cdp():
+                        log(f"  ❌ 账号 {username} 启动浏览器失败，跳过")
+                        results.append((username, False, False))
+                        continue
+
+                log(f"通过 CDP 连接 {BROWSER_NAME}（{CDP_URL}）...")
+                browser = p.chromium.connect_over_cdp(CDP_URL)
+                log("✅ CDP 连接成功")
+
+                # 复用默认 context：Cookie 写入当前账号 profile，次日无需重新登录
                 page, context, owns_context = new_browser_session(browser)
 
                 # 安装 XHR 拦截器
@@ -1578,11 +1750,10 @@ def run_checkin():
                 except Exception as e:
                     log(f"XHR 拦截器安装失败: {e}")
 
-                # 登录
+                # 登录（已登录且账号匹配时直接跳过）
                 if not ensure_login(page, username, password):
                     log(f"❌ 账号 {username} 登录失败，跳过")
                     results.append((username, False, False))
-                    close_browser_session(page, context, owns_context)
                     continue
 
                 # 执行任务
@@ -1594,12 +1765,21 @@ def run_checkin():
                 log(f"  每日签到: {'✅ 成功' if checkin_ok else '❌ 失败'}")
                 results.append((username, article_ok, checkin_ok))
 
-                close_browser_session(page, context, owns_context)
-                log("  浏览器上下文已关闭（session 隔离）" if owns_context else "  已关闭标签页（保留默认 profile 登录态）")
-
             except Exception as e:
                 log(f"❌ 账号 {username} 执行异常: {e}")
                 results.append((username, False, False))
+            finally:
+                if ACCOUNT_PROFILE_ENABLED:
+                    # 关闭浏览器把登录态刷新到磁盘，并释放 CDP 端口给下一账号
+                    close_browser_gracefully(browser, page)
+                else:
+                    if page is not None:
+                        close_browser_session(page, context, owns_context)
+                    if browser is not None:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
 
         log("")
         log("==================== 全部账号执行结果汇总 ====================")
@@ -1607,8 +1787,8 @@ def run_checkin():
             log(f"  {username}: 阅读{'✅' if article_ok else '❌'} | 签到{'✅' if checkin_ok else '❌'}")
         log("==================== 所有任务执行完毕 ====================")
 
-        browser.close()
-        log(f"CDP 连接已断开（{BROWSER_NAME} 浏览器继续运行）")
+        if not ACCOUNT_PROFILE_ENABLED:
+            log(f"CDP 连接已断开（{BROWSER_NAME} 浏览器继续运行）")
 
 if __name__ == "__main__":
     run_checkin()
