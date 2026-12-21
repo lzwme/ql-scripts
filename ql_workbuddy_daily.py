@@ -10,7 +10,7 @@ except Exception:
 cron: 10 7,12,23 * * *
 new Env('WorkBuddy每日自动签到')
 
-🌱 WorkBuddy Daily - 全能签到脚本 v3.55
+🌱 WorkBuddy Daily - 全能签到脚本 v3.61
 ════════════════════════════════════════════════════════════════
 
 📌 这是什么
@@ -175,7 +175,7 @@ new Env('WorkBuddy每日自动签到')
    · 礼包补偿：先查 active/claimed/credit_num，再按回执 credit 判定本次到账；本地按活动期防重
    · 企业形态以账号 enterpriseId 为准；token_source 只表示授权流程，不作为跳过任务依据
    · 会话 ID：conversationId 用 UUID v4，request/message ID 用 32 hex 毫秒前缀；不再上报项目缩写前缀
-   · 官方指纹：CN 桌面 UA/版本/commit/releaseDate/cpu/内存对齐 5.9.3，并补 qimei36
+   · 官方指纹：CN 桌面 UA/版本/commit/releaseDate/cpu/内存对齐 5.12.3，并补 qimei36
    · 网页会话收尾：真实对话完成即 stop，失败再 delete；撞 10105 时自动清理同前缀旧会话
    · 凭据失效隔离：AT/RT 过期或格式错只跳过该账号并给出排障提示，不再整轮崩溃
    · 子任务开关：WORKBUDDY_TASKS（白名单）/ WORKBUDDY_SKIP_TASKS（黑名单）——
@@ -234,12 +234,16 @@ CREDITS_EXPIRY_WINDOW_DAYS = 365 * 101
 WEB_CONVERSATIONS_PATH = "/console/webchat/conversations"
 WEB_CONVERSATION_ACTIVE_STATUSES = ("working", "creating", "pending")
 WEB_CONVERSATION_PRUNE_KEEP = 8
-WORKBUDDY_UA_CN = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
-DESKTOP_VERSION_CN = "5.9.3"
-# 5.9.3.42398134-d4692421 官方安装包对应的构建号与 releaseDate；
-# 不要用第三方仓库里抄错的 5.8.x 旧值冒充 5.9.3 指纹。
-DESKTOP_COMMIT_CN = "d46924219e79332f49c37ccebf27292f87001b19"
-DESKTOP_RELEASE_CN = 1793093056315
+WORKBUDDY_UA_CN = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+DESKTOP_VERSION_CN = "5.12.3"
+# 5.12.3 官方分发包 cli/product.json 的 genieVersion / commit / date：
+#   genieVersion = 5.12.3
+#   commit       = ecf7b820832c1ea9d8139651012fe64f67514636
+#   date         = 2026-12-02T17:49:27.233Z → 1796233767233
+# 2026-12 起「发现应用」类任务要求电脑端 ≥ 5.12.3，旧 5.9.3 指纹会被判版本不够。
+# 上一组 5.9.3 三元组（d4692421… / 1793093056315）来自 5.9.3 真机 /v2/report 实采。
+DESKTOP_COMMIT_CN = "ecf7b820832c1ea9d8139651012fe64f67514636"
+DESKTOP_RELEASE_CN = 1796233767233
 UA = WORKBUDDY_UA_CN
 
 # ---------- 任务代码 → 中文名映射 ----------
@@ -252,6 +256,7 @@ TASK_NAME_CN = {
     "Expert_Philanthropy": "公益专家",
     "Hp_Appearance": "和平精英主题",
     "Buddy_App": "发现应用",
+    "Buddy_APP_Click": "体验发现应用",
     "Buddy_App_QQ": "企鹅教师助手",
     "Model_chat_GLM5.2": "GLM-5.2模型对话",
     "black_cat": "夜猫子活动",
@@ -658,8 +663,21 @@ def _account_identity(user, at="", rt=""):
     return "user:" + user if user else ""
 
 
+def _token_issued_at(tok):
+    """返回 JWT 签发时间 iat（无则 exp，再无则 0），用于判断两份 RT 谁更新。
+
+    重新登录会拿到更新鲜的 RT；轮换后的 store RT 也比旧环境变量更新鲜。
+    两者字符串不同、身份相同，靠签发时间决定该覆盖还是保留。
+    """
+    c = _jwt_claims(tok)
+    try:
+        return int(c.get("iat") or c.get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _parse_env_tokens(raw):
-    """解析环境变量：支持换行或 @ 分隔；每项返回 (手机号, AT, RT)。
+    """解析环境变量：支持换行、@ 或青龙同名变量拼接的 &；每项返回 (手机号, AT, RT)。
 
     合法形态（引号/首尾空格会被清理）：
       手机号:AT:RT      ← 推荐（AT 可留空 → 手机号::RT）
@@ -670,7 +688,7 @@ def _parse_env_tokens(raw):
     items = []
     if not raw:
         return items
-    for line in raw.replace("@", "\n").splitlines():
+    for line in raw.replace("@", "\n").replace("&", "\n").splitlines():
         line = line.strip().strip('"').strip("'").strip()
         if not line:
             continue
@@ -931,6 +949,7 @@ def auto_refresh():
                 if ident:
                     existing_identity.setdefault(ident, key)
             added = 0
+            changed = False
             for user, at, rt in _parse_env_tokens(env_rt):
                 if not (rt or at):
                     continue
@@ -939,6 +958,17 @@ def auto_refresh():
                     # 没有稳定身份：保留 store 里的现有账号，不用环境变量覆盖
                     continue
                 if ident in existing_identity:
+                    # 相同稳定身份：重新登录拿到的新 RT 应覆盖旧令牌池。
+                    # 用签发时间判断新旧，避免旧环境变量把已轮换的新 RT 又改回去。
+                    old_key = existing_identity[ident]
+                    ent = store.get(old_key)
+                    if (isinstance(ent, dict) and rt
+                            and rt != ent.get("refresh_token", "")
+                            and _token_issued_at(rt) > _token_issued_at(ent.get("refresh_token", ""))):
+                        ent["refresh_token"] = rt
+                        if at:
+                            ent["access_token"] = at
+                        changed = True
                     continue
                 key = user or (_token_user(at) if at else "env-%d" % (len(store) + 1))
                 if key in store:       # 同名但不是同一稳定身份：保留旧账号，另起键名
@@ -950,9 +980,15 @@ def auto_refresh():
                 store[key] = {"refresh_token": rt or "", "access_token": at or ""}
                 existing_identity[ident] = key
                 added += 1
-            if added:
+                changed = True
+            if changed:
                 _save_refresh_store(store)
-                print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
+                try:
+                    _rebuild_token_file(store)
+                except Exception as exc:
+                    print("⚠️ 令牌池已更新，但 AT 文件重建失败: %s" % str(exc)[:80])
+                if added:
+                    print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
         if not os.path.exists(REFRESH_STORE):
             return
         try:
@@ -1546,9 +1582,14 @@ def _task_snapshot_prog(snapshot, code):
     return _task_status_of(row), progress.get("current"), progress.get("target")
 
 
+# 动态发现的新「发现应用」任务 code（如新版 5.12.3 任务），运行时由 _buddy_app_codes 填充
+_BUDDY_APP_DYNAMIC_CODES = set()
+
+
 def _is_growth_task_code(code):
     code = str(code or "")
-    return code in TASK_NAME_CN or code.startswith("expert_use_")
+    return (code in TASK_NAME_CN or code.startswith("expert_use_")
+            or code in _BUDDY_APP_DYNAMIC_CODES)
 
 
 def _task_snapshot_skip_reason(snapshot, code):
@@ -1601,13 +1642,35 @@ def _task_snapshot_needs_action(snapshot, code, row=None, state=None):
     return _task_state_needs_action(*state)
 
 
-def _run_cloud_task(label, codes, fn, log, snapshot=None):
-    """执行一个云端子任务；快照确认无需动作时不发任何上游请求。"""
+_QUIET_SKIP_PREFIXES = ("该账号未下发此任务", "已完成/已领奖", "已达标待领奖", "未到上线时间")
+
+
+def _skip_reason_is_quiet(reason):
+    """整组任务都是「该账号没有 / 已领过 / 已达标 / 未到时间」→ 可静默跳过。
+
+    日志里只保留这个账号真正要做的事，避免十几行「未下发」刷屏。
+    """
+    parts = [p.strip() for p in str(reason or "").split("；") if p.strip()]
+    if not parts:
+        return False
+    return all(any(p.startswith(pre) for pre in _QUIET_SKIP_PREFIXES) for p in parts)
+
+
+def _run_cloud_task(label, codes, fn, log, snapshot=None, quiet_stats=None):
+    """执行一个云端子任务；快照确认无需动作时不发任何上游请求。
+
+    quiet_stats 传入 dict 时，整组「未下发/已领奖/未到时间」的任务静默跳过并计数，
+    由调用方在阶段末尾打一行汇总（自动识别账号任务，日志不再刷屏）。
+    """
     if not want(*codes):
         log("   ⏭️ %s: 按配置跳过" % label)
         return None
     reason = _task_snapshot_group_skip_reason(snapshot, codes)
     if reason:
+        if quiet_stats is not None and _skip_reason_is_quiet(reason):
+            quiet_stats["quiet"] = quiet_stats.get("quiet", 0) + 1
+            quiet_stats.setdefault("reasons", []).append((label, reason))
+            return None
         log("   ⏭️ %s: 快照跳过（%s）" % (label, reason))
         return None
     try:
@@ -3019,18 +3082,48 @@ def t_team_3(s, uid, nick, log):
     log("   召唤3次专家团: %s %s/%s" % (st, cur, tgt))
 
 
+def _buddy_app_codes(snapshot=None, rows=None):
+    """Buddy 应用任务代码：固定两个 + 动态发现的「发现应用」类新任务。
+
+    WorkBuddy 会不定时上线新版「体验 WorkBuddy『发现应用』」任务（不同 task_code，
+    可能带客户端版本门槛）。这里按标题/描述匹配，避免新 code 未收录就被漏掉。
+    """
+    codes = ["Buddy_App", "Buddy_App_QQ", "Buddy_APP_Click"]
+    if rows is None and isinstance(snapshot, dict):
+        rows = list((snapshot.get("rows") or {}).values())
+    for row in (rows or []):
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("task_code") or row.get("code") or "").strip()
+        if not code or code in codes:
+            continue
+        blob = " ".join(str(row.get(k) or "") for k in
+                        ("title", "task_title", "task_name", "task_desc", "description"))
+        if "发现应用" in blob or "Buddy 应用" in blob or "Buddy应用" in blob:
+            codes.append(code)
+            globals().setdefault("_BUDDY_APP_DYNAMIC_CODES", set()).add(code)
+    return codes
+
+
 def t_buddy_apps(s, uid, nick, log):
     """发现应用/企鹅教师助手：desktop_buddy5_sequence + report_desktop_events"""
-    for task in ("Buddy_App", "Buddy_App_QQ"):
+    try:
+        codes = _buddy_app_codes(rows=_growth_task_rows(s))
+    except NameError:
+        # 单测按源码装载本函数时不会带上这两个 helper，退回固定两个 code
+        codes = ["Buddy_App", "Buddy_App_QQ"]
+    for task in codes:
         st, cur, tgt = prog(s, task)
         if st is None:
-            # 未下发（如 Buddy_App_QQ 已下线）→ 不发 buddyapp 五连
-            log("   %s: 当前任务列表未下发（可能已下线），跳过" % task)
+            # 未下发（如 Buddy_App_QQ 已下线）→ 静默跳过，不发 buddyapp 五连
             continue
         if st in ("completed", "claimed"):
             continue
-        buddy_id = QQ_TPL if "QQ" in task else "buddy-app-default"
-        buddy_name = "企鹅教师助手" if "QQ" in task else "发现应用"
+        # 统一用真机验证过的「企鹅教师助手」Buddy（cb_y5Dy46tPQGGWtueMxXbe）：
+        # 实测进入它会把 Buddy_App（进入任意一个 Buddy 应用）与 Buddy_App_QQ 一并点亮；
+        # 旧代码给 Buddy_App 用的 "buddy-app-default" 是占位 id，不是真实应用。
+        buddy_id = QQ_TPL
+        buddy_name = "企鹅教师助手"
         evs = desktop_buddy5_sequence(uid, nick, buddy_id, buddy_name)
         try:
             report_status = report_desktop_events(s, uid, nick, evs)
@@ -3046,7 +3139,8 @@ def t_buddy_apps(s, uid, nick, log):
                 claim(s, task, log)
         except Exception as e:
             log("   %s: buddyapp failed %s" % (task, str(e)[:60]))
-    log("   发现应用/企鹅教师助手: %s / %s" % (prog(s, "Buddy_App")[0], prog(s, "Buddy_App_QQ")[0]))
+    log("   发现应用/企鹅教师助手: %s" % " / ".join(
+        "%s=%s" % (c, prog(s, c)[0]) for c in codes))
 
 
 def _fetch_hp_theme(s):
@@ -3591,8 +3685,7 @@ def t_redeem(s, uid, nick, log, streak_days=None):
     for tier, need, label in tiers:
         tst = status.get(tier, "")
         if tst == "claimed":
-            log("   🎁兑换%s档: 已兑换过" % label)
-            continue
+            continue  # 已兑换：静默
         if tst == "locked" or (streak_days is not None and streak_days < need):
             continue
         rr = s.post(BASE + "/v2/activity/growth/redeem",
@@ -3606,7 +3699,7 @@ def t_redeem(s, uid, nick, log, streak_days=None):
                                                         d.get("energy_granted", 0),
                                                         d.get("chances_granted", 0), extra))
         elif code == 409:
-            log("   🎁兑换%s档: 已兑换过" % label)
+            pass  # 已兑换：静默
         # 403=天数不足，静默
 
 
@@ -4417,8 +4510,7 @@ def t_first_buddy(s, uid, nick, log, initial_state=None):
                     else prog(s, "first_buddy"))
     have = has_buddy(s)
     if st in ("completed", "claimed") and have is not False:
-        log("   🐱首只Buddy: 已 %s %s/%s" % (st, cur, tgt))
-        return
+        return  # 已完成：静默
     if have is False and st in ("completed", "claimed"):
         log("   🐱首只Buddy: 任务已 %s，但服务端无 Buddy 实例 → 尝试补建" % st)
     ensure_first_buddy(s, uid, nick, log)
@@ -5467,6 +5559,13 @@ def t_campaigns(s, uid, nick, log):
         if not rows:
             log("   ⏭️ %s: 活动任务未下发/已结束" % spec["label"])
             continue
+        # 全部任务都已领奖 → 折叠成一行，不再逐条刷「已领奖」
+        _spec_tasks = spec["tasks"]
+        if _spec_tasks and all((rows.get(t["task"]) or {}).get("claimed_at")
+                               for t in _spec_tasks):
+            log("   🎪 %s（%s）: 全部已领奖 %d/%d"
+                % (spec["label"], camp, len(_spec_tasks), len(_spec_tasks)))
+            continue
         log("   🎪 %s（%s）" % (spec["label"], camp))
         for task in spec["tasks"]:
             code = task["task"]
@@ -6136,7 +6235,8 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
     不参与最终有效期提醒或完成度汇报。
     """
     known = {"create_canvas", "playbook_prompt", "RichMeow_Chat", "Library_read", "Expert_lighthouse",
-             "Expert_Philanthropy", "Hp_Appearance", "Buddy_App", "Buddy_App_QQ", "Model_chat_GLM5.2",
+             "Expert_Philanthropy", "Hp_Appearance", "Buddy_App", "Buddy_APP_Click",
+             "Buddy_App_QQ", "Model_chat_GLM5.2",
              "black_cat", "Expert_team_use_3", "first_buddy", "chat_5", "skill_share", "skill_1", "expert_5",
              "template_5", "automation_1", "workstation_expert", "WorkBuddy_Valorant",
              "expert_use_maidehao", "expert_use_douyinyin",
@@ -6177,6 +6277,7 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
     if not rows:
         log("   ⚠️任务发现未取得任何任务行")
         return
+    level_items = []
     for t in rows:
         if not isinstance(t, dict):
             continue
@@ -6187,16 +6288,18 @@ def t_unknown_tasks(s, uid, nick, log, snapshot=None):
         title = str(t.get("title") or t.get("task_title") or t.get("task_name") or "")
         desc = str(t.get("task_desc") or t.get("description") or "")[:50]
         if code in LEVEL_TASK_CODES:
-            if code == "wechat_linked":
-                log("   ⚠️等级任务需客户端: %s %s — 需在官方客户端绑定微信" % (code, title))
-            else:
-                log("   ℹ️等级任务(只发现): %s %s %s" % (code, title, st))
+            # 等级任务是客户端侧行为，脚本只读：合并成一行，不逐条刷屏
+            level_items.append("%s=%s" % (title or code, st or "?"))
+            continue
         elif "subscribe" in code.lower() or "公众号" in (title + desc):
             log("   ⚠️新任务需手动: %s %s (%s) — 需微信扫码关注公众号" % (code, title, desc))
         elif "donat" in code.lower() or "捐款" in desc or "公益" in title:
             log("   ⚠️新任务需手动: %s %s (%s) — 涉及真实捐款" % (code, title, desc))
         else:
             log("   ⚠️未覆盖新任务: %s %s (%s) — 请反馈更新脚本" % (code, title, desc))
+    if level_items:
+        log("   ℹ️ 等级任务 %d 项（客户端侧，脚本只读）：%s"
+            % (len(level_items), " · ".join(level_items)))
 
 
 def claim_ready_tasks(s, log):
@@ -6759,11 +6862,10 @@ def run_account(idx, acc, do_desktop):
             task_snapshot, "skill_1",
             state=(skill_st, skill_cur, skill_tgt))
     desktop_skipped = False
-    if desktop_snapshot_ok and (not need_rich or not need_skill):
-        log("  🖥️ 桌面任务: 快照跳过可结算项 RichMeow=%s skill_1=%s" % (
+    # 快照里桌面任务都已完成/未下发 → 静默（只留真正要做的）
+    if desktop_snapshot_ok and (need_rich or need_skill):
+        log("  🖥️ 桌面任务: 待做 RichMeow=%s skill_1=%s" % (
             rich_st or "未下发", skill_st or "未下发"))
-    elif rich_st is None or skill_st is None:
-        log("  🖥️ 桌面任务: 有任务未下发（RichMeow=%s skill_1=%s），未下发项不执行" % (rich_st, skill_st))
     if (need_rich or need_skill) and not want("desktop", "RichMeow_Chat", "skill_1"):
         log("  🖥️ 桌面任务: 按配置跳过（desktop）")
         need_rich = need_skill = False
@@ -6773,9 +6875,8 @@ def run_account(idx, acc, do_desktop):
         t_desktop_tasks(s, uid, nick, tok, log, need_rich, need_skill)
     elif need_rich or need_skill:
         log("── 桌面任务跳过(--no-desktop): RichMeow=%s skill_1=%s ──" % (need_rich, need_skill))
-    else:
-        if not desktop_skipped:
-            log("  🖥️ 桌面任务: 无需执行（已结算、锁定或未下发），跳过")
+    elif not desktop_skipped:
+        pass  # 桌面任务已结算/未下发：静默，不再打「无需执行」
     # 任务
     log("  ☁️ ── 云端任务 ──")
     if TASK_ONLY or TASK_SKIP:
@@ -6787,7 +6888,8 @@ def run_account(idx, acc, do_desktop):
         _usage = {"chat_5", "model_chat_glm5.2", "desktop", "richmeow_chat", "skill_share", "skill_1", "black_cat",
                   "expert_5", "expert_team_use_3", "template_5", "create_canvas", "playbook_prompt",
                   "sequential_tasks_1", "sequential_tasks_3", "sequential_tasks_5",
-                  "automation_1", "library_read", "hp_appearance", "buddy_app", "buddy_app_qq",
+                  "automation_1", "library_read", "hp_appearance", "buddy_app",
+                  "buddy_app_click", "buddy_app_qq",
                   "expert_lighthouse", "workbuddy_valorant", "expert_use_maidehao",
                   "expert_use_douyinyin", "expert_use_shangjia_xuanchuan",
                   "expert_use_bowangwang"}
@@ -6796,13 +6898,16 @@ def run_account(idx, acc, do_desktop):
             log("   ⚠️ 未包含任何「使用类」任务 → 成长中心的今日活跃（热力墙）不会点亮")
             log("      （签到/积分不受影响；想同时点亮热力墙建议保留一个对话类任务：WORKBUDDY_TASKS=checkin,travel,chat_5）")
 
+    task_stats = {"quiet": 0, "reasons": []}
+
     def _run(label, codes, fn):
-        return _run_cloud_task(label, codes, fn, log, snapshot=task_snapshot)
+        return _run_cloud_task(label, codes, fn, log, snapshot=task_snapshot,
+                               quiet_stats=task_stats)
 
     # 前置：无 Buddy 实例时，其余任务 accept 会被服务端拒绝（prerequisite not met: first_buddy）
     first_row = _task_snapshot_row(task_snapshot, "first_buddy")
     first_reason = _task_snapshot_skip_reason(task_snapshot, "first_buddy")
-    if first_reason:
+    if first_reason and not _skip_reason_is_quiet(first_reason):
         log("   🐱首只Buddy: 快照状态「%s」，仍回读实例前置" % first_reason)
     t_first_buddy(
         s, uid, nick, log,
@@ -6817,7 +6922,8 @@ def run_account(idx, acc, do_desktop):
     _checkin_state = {}
     _run("每日签到", ["checkin"], lambda: t_sign(s, uid, nick, log, _checkin_state))
     _run("召唤3次专家团", ["Expert_team_use_3"], lambda: t_team_3(s, uid, nick, log))
-    _run("发现应用/企鹅教师助手", ["Buddy_App", "Buddy_App_QQ"], lambda: t_buddy_apps(s, uid, nick, log))
+    _run("发现应用/企鹅教师助手", _buddy_app_codes(snapshot=task_snapshot),
+         lambda: t_buddy_apps(s, uid, nick, log))
     _run("和平精英主题", ["Hp_Appearance"], lambda: t_theme(s, uid, nick, log))
     _run("体验资料库", ["Library_read"], lambda: t_library(s, uid, nick, log))
     _run("设计/自动化/灵感", ["create_canvas", "automation_1", "playbook_prompt"],
@@ -6878,6 +6984,31 @@ def run_account(idx, acc, do_desktop):
         t_unknown_tasks(s, uid, nick, log, snapshot=task_snapshot)
     except Exception as e:
         log("   ⚠️任务发现异常: %s" % str(e)[:80])
+    # 自动识别账号任务：只留这个账号真正要做的事，其余静默跳过并汇总一行
+    if task_stats.get("quiet") and isinstance(task_snapshot, dict):
+        # 只统计成长任务（桌面 / 小程序两源）；等级任务是客户端侧只读，不算「待做」
+        _have = set()
+        for _src_key in ("desktop", "mp"):
+            for _row in (((task_snapshot.get("sources") or {}).get(_src_key) or {})
+                         .get("rows") or []):
+                _code = _task_code_of(_row)
+                if _code:
+                    _have.add(_code)
+        _act = sorted((task_snapshot.get("actionable") or set()) & _have)
+        _rdy = sorted((task_snapshot.get("ready") or set()) & _have)
+        _act_known = [c for c in _act if _is_growth_task_code(c)]
+        _act_manual = [c for c in _act if c not in _act_known]
+        _names = "、".join(TASK_NAME_CN.get(c, c) for c in _act_known[:6])
+        if len(_act_known) > 6:
+            _names += " 等 %d 项" % len(_act_known)
+        _manual_txt = ""
+        if _act_manual:
+            _manual_txt = " · 需手动 %d：%s" % (
+                len(_act_manual), "、".join(_act_manual[:4]))
+        log("   📋 任务自动识别：本账号下发 %d 项（待做 %d%s · 待领奖 %d%s）· 静默跳过 %d 组（未下发/已领奖/未到时间）"
+            % (len(_have), len(_act_known),
+               ("：" + _names) if _names else "", len(_rdy), _manual_txt,
+               task_stats["quiet"]))
     # 领奖：按进度补领，不依赖 accept_status 的瞬时状态
     log("  🎁 ── 领奖 ──")
     claim_ready_tasks(s, log)

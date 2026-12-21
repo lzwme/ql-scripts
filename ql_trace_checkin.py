@@ -590,7 +590,7 @@ def log_head(title):
 
 
 # ══════════════════ HTTP（强制直连，不走系统代理） ══════════════════
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_opener = urllib.request.build_opener()  # 尊重 http_proxy/https_proxy 环境变量
 
 
 def _post(url, headers, body='{}', timeout=30):

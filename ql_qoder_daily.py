@@ -99,6 +99,10 @@ CAMPAIGN_REWARD_PATH = "/sash/api/v1/me/campaigns/%s/reward"
 QUOTA_USAGE_PATH = "/api/v2/quota/usage"
 DEVICE_REFRESH_PATH = "/api/v1/deviceToken/refresh"
 JOB_REFRESH_PATH = "/api/v1/jobToken/refresh"
+PRO_ELIGIBILITY_PATH = "/sash/api/v1/me/pro-upgrade/eligibility"
+PRO_CLAIM_PATH = "/sash/api/v1/me/pro-upgrade/claim"
+DAILY_CHECKIN_STATUS_PATH = "/sash/api/v1/me/daily-check-in/status"
+DAILY_CHECKIN_CLAIM_PATH = "/sash/api/v1/me/daily-check-in/claim"
 SASH_CLIENT_TYPE = "10"
 SASH_USER_AGENT = "Qoder"
 STORE_FILE = os.path.join(SCRIPT_DIR, "qoder_tokens.json")
@@ -1353,6 +1357,221 @@ def do_pro_upgrade(account):
     return True, True, "Pro 升级包领取已受理，积分到账待回读确认"
 
 
+def campaign_display_title(row):
+    """活动展示名：优先 placements 里的中文标题，回退原始 title/campaignId。"""
+    if not isinstance(row, dict):
+        return ""
+    placements = row.get("placements")
+    if isinstance(placements, list):
+        for kind in ("POPUP", "USAGE"):
+            for item in placements:
+                if not isinstance(item, dict) or item.get("type") != kind:
+                    continue
+                content = item.get("content")
+                zh = content.get("zh") if isinstance(content, dict) else None
+                title = zh.get("title") if isinstance(zh, dict) else None
+                if isinstance(title, str) and title.strip():
+                    return title.strip()
+    return first_text(row.get("title"), row.get("name"), campaign_id_of(row))
+
+
+def campaign_is_claimable_task(row, now=None):
+    """活动行是否属于任务中心里『当前可领取』的任务（每日签到 / 兑换码 / 券类等）。"""
+    if not isinstance(row, dict):
+        return False
+    if not campaign_is_active(row, now):
+        return False
+    if not campaign_id_of(row):
+        return False
+    action_type = first_text(row.get("actionType"))
+    if action_type not in ("", "CLAIM_BENEFIT"):
+        return False
+    return first_text(row.get("claimStatus")).upper() == "CLAIMABLE"
+
+
+def claim_redemption_code(response):
+    payload = json_of(response)
+    body = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if isinstance(body, dict):
+        return first_text(body.get("redemptionCode"))
+    return ""
+
+
+def do_campaign_tasks(account):
+    """领取活动列表里所有 CLAIMABLE 的 CLAIM_BENEFIT 任务（含兑换码/券类）。
+
+    与 do_checkin 的每日 Credits 分类互补：任务中心里所有当前可领的活动
+    （新人任务兑换券、活动 Credits、未领的每日签到等）都逐个 claim，
+    领取后按服务端回执记下兑换码，已领取/被阻塞/失败分别归类。
+    返回 (ok, 本次领取/已领条数, 摘要文本)。
+    """
+    rows, _response, _risk_note, error = fetch_campaign_rows(account)
+    if error:
+        return False, 0, "任务中心查询失败：%s" % error
+    targets = [row for row in rows if campaign_is_claimable_task(row)]
+    if not targets:
+        return True, 0, "任务中心：当前没有可领取的活动任务"
+    done_parts = []
+    failed_parts = []
+    for index, row in enumerate(targets):
+        campaign_id = campaign_id_of(row)
+        label = campaign_display_title(row)
+        try:
+            claim = claim_campaign(account, campaign_id)
+            verdict, amount, verdict_message = claim_response_verdict(claim)
+        except Exception as exc:
+            failed_parts.append("%s:%s" % (label, exc))
+            continue
+        if verdict == "claimed":
+            code = claim_redemption_code(claim)
+            if code:
+                done_parts.append("%s（兑换码 %s）" % (label, code))
+            elif amount > 0:
+                done_parts.append("%s（+%.0f）" % (label, amount))
+            else:
+                done_parts.append(label)
+        elif verdict == "already":
+            done_parts.append("%s（已领取）" % label)
+        else:
+            failed_parts.append("%s:%s" % (label, verdict_message))
+        if index + 1 < len(targets):
+            time.sleep(1.0)
+    parts = []
+    if done_parts:
+        parts.append("处理 %d 项：%s" % (len(done_parts), "、".join(done_parts)))
+    if failed_parts:
+        parts.append("未成功 %d 项：%s" % (len(failed_parts), "；".join(failed_parts)))
+    return (not failed_parts), len(done_parts), "任务中心：" + "；".join(parts)
+
+
+def do_pro_upgrade_endpoint(account):
+    """官方现行 Pro 升级包接口：eligibility → claim → 额度回读。
+
+    返回 (ok, new, message, available)。available=False 表示该区域/账号没有
+    该接口（404/403/405/410），调用方可以回退到 campaigns 里发现 Pro 活动。
+    """
+    headers, _note = risky_sash_headers(account, account.get("uid", ""))
+    response = request("GET", account["base"] + PRO_ELIGIBILITY_PATH,
+                       headers=headers, retries=1)
+    if response.status_code in (403, 404, 405, 410):
+        return True, False, "Pro 升级接口未开放", False
+    if response.status_code == 401 or auth_dead_response(response):
+        if account.get("refresh"):
+            try:
+                refresh_account(account)
+            except Exception:
+                return False, False, "Pro 升级资格查询鉴权失败", True
+            headers, _note = risky_sash_headers(account, account.get("uid", ""))
+            response = request("GET", account["base"] + PRO_ELIGIBILITY_PATH,
+                               headers=headers, retries=1)
+    if response.status_code != 200:
+        return False, False, "Pro 升级资格查询失败（HTTP %s）" % response.status_code, True
+    payload = json_of(response)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    eligible = data.get("eligible") if isinstance(data, dict) else None
+    if not isinstance(eligible, bool):
+        return False, False, "Pro 升级资格响应缺少 eligible 布尔值", True
+    if not eligible:
+        return True, False, "Pro 升级包不可领取（已领或未开放）", True
+
+    try:
+        before = quota_total_remaining(account)
+    except Exception:
+        before = None
+    claim = request("POST", account["base"] + PRO_CLAIM_PATH, headers=headers, body={}, retries=1)
+    if claim.status_code == 409:
+        return True, False, "Pro 升级包已领取过，本次不计新增", True
+    verdict, amount, message = claim_response_verdict(claim)
+    if verdict == "already":
+        return True, False, "Pro 升级包已领取过，本次不计新增", True
+    if verdict != "claimed":
+        return False, False, "Pro 升级包领取失败：%s" % message, True
+    time.sleep(2)
+    try:
+        after = quota_total_remaining(account)
+    except Exception:
+        after = None
+    delta = None
+    if before is not None and after is not None:
+        delta = after - before
+    if delta is not None and delta > 0:
+        return True, True, "Pro 升级包领取成功，额度回读 +%d" % int(delta), True
+    if delta is not None:
+        return True, True, "Pro 领取已受理，额度回读暂未增加（%.0f → %.0f）" % (before, after), True
+    if amount > 0:
+        return True, True, "Pro 升级包领取已受理，活动面值 %.0f（余额回读暂不可用）" % amount, True
+    return True, True, "Pro 升级包领取已受理，积分到账待回读确认", True
+
+
+def do_legacy_checkin(account):
+    """旧版 /daily-check-in 签到接口（活动平台未下发每日活动时的兜底）。
+
+    返回 (ok, new, message)。
+    """
+    headers = sash_headers(account["access"])
+    response = request("GET", account["base"] + DAILY_CHECKIN_STATUS_PATH,
+                       headers=headers, retries=1)
+    if response.status_code in (403, 404, 405, 410):
+        return True, False, "旧版签到接口未开放（HTTP %s）" % response.status_code
+    if response.status_code == 401 or auth_dead_response(response):
+        if account.get("refresh"):
+            try:
+                refresh_account(account)
+            except Exception:
+                return False, False, "旧版签到状态查询鉴权失败"
+            headers = sash_headers(account["access"])
+            response = request("GET", account["base"] + DAILY_CHECKIN_STATUS_PATH,
+                               headers=headers, retries=1)
+    if response.status_code != 200:
+        return False, False, "旧版签到状态查询失败（HTTP %s）" % response.status_code
+    payload = json_of(response)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return False, False, "旧版签到状态响应格式异常"
+    status = first_text(data.get("status")).upper()
+    last = data.get("lastClaimedAt")
+    if status == "CLAIMED" and last is not None:
+        try:
+            stamp = float(last)
+            if stamp > 100000000000:
+                stamp = stamp / 1000.0
+            today = time.strftime("%Y-%m-%d", time.gmtime(stamp + 8 * 3600))
+            if today == time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600)):
+                return True, False, "旧版签到：今日已签到"
+        except (TypeError, ValueError):
+            pass
+    if status not in ("CLAIMABLE", "CLAIMED"):
+        return True, False, "旧版签到活动未开放（status=%s）" % (status or "?")
+    try:
+        before = quota_total_remaining(account)
+    except Exception:
+        before = None
+    claim = request("POST", account["base"] + DAILY_CHECKIN_CLAIM_PATH,
+                    headers=headers, body={}, retries=1)
+    if claim.status_code == 409:
+        return True, False, "旧版签到：今日已签到"
+    payload2 = json_of(claim)
+    body2 = payload2.get("data") if isinstance(payload2.get("data"), dict) else payload2
+    if isinstance(body2, dict) and first_text(body2.get("result")).upper() == "ALREADY_CLAIMED":
+        return True, False, "旧版签到：今日已签到"
+    if claim.status_code != 200 or (isinstance(body2, dict) and body2.get("success") is False):
+        return False, False, "旧版签到领取失败（HTTP %s）" % claim.status_code
+    reward = amount_of(body2.get("rewardCredits") if isinstance(body2, dict) else 0)
+    time.sleep(1.5)
+    try:
+        after = quota_total_remaining(account)
+    except Exception:
+        after = None
+    delta = None
+    if before is not None and after is not None:
+        delta = after - before
+    if delta is not None and delta > 0:
+        return True, True, "旧版签到成功，额度回读 +%d" % int(delta)
+    if reward > 0:
+        return True, True, "旧版签到成功 +%d credits" % int(reward)
+    return True, True, "旧版签到已受理，积分到账待回读确认"
+
+
 # ---------- 推送 ----------
 
 def post_json(url, payload, timeout=20):
@@ -1528,10 +1747,21 @@ def main():
             icon = "✅" if success else "ℹ️"
             log("   %s %s" % (icon, message))
             report.append("账号%d %s: %s %s" % (index, account["note"], icon, message))
-            pro_ok, pro_new, pro_message = do_pro_upgrade(account)
+            if not success and "上游暂未给该账号下发每日积分活动" in message:
+                legacy_ok, legacy_new, legacy_message = do_legacy_checkin(account)
+                legacy_icon = "✅" if legacy_ok and legacy_new else ("ℹ️" if legacy_ok else "❌")
+                log("   %s %s" % (legacy_icon, legacy_message))
+                report.append("账号%d %s: %s %s" % (index, account["note"], legacy_icon, legacy_message))
+            pro_ok, pro_new, pro_message, pro_available = do_pro_upgrade_endpoint(account)
+            if not pro_available:
+                pro_ok, pro_new, pro_message = do_pro_upgrade(account)
             pro_icon = "✅" if pro_ok and pro_new else ("ℹ️" if pro_ok else "❌")
             log("   %s %s" % (pro_icon, pro_message))
             report.append("账号%d %s: %s %s" % (index, account["note"], pro_icon, pro_message))
+            tasks_ok, tasks_count, tasks_message = do_campaign_tasks(account)
+            tasks_icon = "✅" if tasks_ok and tasks_count else ("ℹ️" if tasks_ok else "❌")
+            log("   %s %s" % (tasks_icon, tasks_message))
+            report.append("账号%d %s: %s %s" % (index, account["note"], tasks_icon, tasks_message))
         except Exception as error:
             log("   ❌ 异常: %s" % error)
             report.append("账号%d %s: ❌ %s" % (index, account["note"], error))
