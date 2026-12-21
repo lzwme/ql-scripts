@@ -24,8 +24,11 @@ const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/6
 
 /** 登录态失效状态码 */
 const INVALID_CODES = ['S0001', 'S00011'];
-/** 今日已签到（join 返回 S2001：今天已经签到，请明天再来哦） */
-const ALREADY_SIGNED_CODES = ['S2001'];
+/**
+ * 前端归为「已签/签到中」的业务码（见 chunk-home.js 的 r 映射表）：
+ * 弹 respMsg 提示，不视为失败。S2001=今天已签；0150=签到中，请稍等。
+ */
+const ALREADY_SIGNED_CODES = ['S2001', '0140', '0130', '0150', '0141'];
 /** 签到成功业务码：00A1 有奖、00A2 无奖、00A0/00A3 已签到或无奖 */
 const SIGN_SUCCESS_CODES = ['00A0', '00A1', '00A2', '00A3'];
 
