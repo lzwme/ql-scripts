@@ -8,9 +8,10 @@
  *   示例：process.env.CSAIR_LOGIN_TOKEN = '4F67...##主号&xxxx##小号'
  *
  * 流程：
- *   1. POST /marketing-tools/activity/load   —— token 换 aid/uid/活动信息
- *   2. GET  /marketing-tools/sign/getSignCalendarNew —— 查本月签到日历（含今日是否已签）
- *   3. POST /marketing-tools/activity/join   —— 执行签到（respCode=0000 且 code=00A1/00A2 视为成功）
+ *   1. POST /mini/api/svc/userInfo/getOneidByToken —— token 换 oneid（抓包确认）
+ *   2. POST /marketing-tools/activity/load   —— token 换 uid/aid/活动信息
+ *   3. GET  /marketing-tools/sign/getSignCalendarNew —— 查本月签到日历（含今日是否已签）
+ *   4. POST /marketing-tools/activity/join   —— 执行签到（respCode=0000 且 code=00A1/00A2 视为成功）
  *
  * 说明：token 无 refresh 机制，失效（S00011 / S0001）需重新抓包更新 CSAIR_LOGIN_TOKEN。
  */
@@ -23,12 +24,17 @@ const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/6
 
 /** 登录态失效状态码 */
 const INVALID_CODES = ['S0001', 'S00011'];
+/** 今日已签到（join 返回 S2001：今天已经签到，请明天再来哦） */
+const ALREADY_SIGNED_CODES = ['S2001'];
 /** 签到成功业务码：00A1 有奖、00A2 无奖、00A0/00A3 已签到或无奖 */
 const SIGN_SUCCESS_CODES = ['00A0', '00A1', '00A2', '00A3'];
 
 interface ApiResult<T = any> {
   respCode?: string;
   respMsg?: string;
+  /** getOneidByToken 接口使用 errorCode/errorMsg 而非 respCode/respMsg */
+  errorCode?: string;
+  errorMsg?: string;
   data?: T;
 }
 
@@ -36,8 +42,9 @@ interface LoadData {
   aid?: string;
   uid?: string;
   oneid?: string;
-  identifyStatus?: string;
-  ffpTier?: string;
+  /** 实测返回布尔 true；旧版本可能为字符串 'Y' */
+  identifyStatus?: boolean | string;
+  ffpTier?: string | number;
   signActivityTitle?: string;
   dayList?: string[];
   activityDtoList?: { signActivity: { activityId: number; activityName: string; needIdentify?: boolean } }[];
@@ -91,6 +98,35 @@ function mask(str: string) {
 
 function isInvalid(code?: string) {
   return INVALID_CODES.includes(String(code));
+}
+
+/** 统一取状态码：getOneidByToken 用 errorCode，其余用 respCode */
+function codeOf(res: ApiResult) {
+  return String(res.respCode ?? res.errorCode ?? '');
+}
+
+/** 统一取状态文案 */
+function msgOf(res: ApiResult) {
+  return String(res.respMsg ?? res.errorMsg ?? '');
+}
+
+/** 是否业务成功 */
+function isOk(res: ApiResult) {
+  return codeOf(res) === '0000';
+}
+
+/**
+ * 用 token 换取 oneid（抓包确认的最小认证接口，POST 空 body）。
+ * 返回 data 即 oneid 字符串；该接口同时可用于校验 token 是否有效。
+ */
+async function getOneidByToken(token: string): Promise<ApiResult<string>> {
+  const { data } = await $.req.post(
+    withParams('/mini/api/svc/userInfo/getOneidByToken'),
+    {},
+    getHeaders(token),
+    { timeout: 20000 }
+  );
+  return parseResp(data);
 }
 
 function parseResp(raw: unknown): ApiResult {
@@ -155,30 +191,44 @@ export async function signCheckIn(cfg: string) {
   if (!token) return $.log('未配置 CSAIR_LOGIN_TOKEN', 'error');
   $.log(`🔑 token：${mask(token)}`);
 
-  // 1. token 换取用户与活动信息
-  const load = await loadActivity(token);
-  if (load.respCode !== '0000') {
-    if (isInvalid(load.respCode)) {
-      return $.log(`token 已失效（${load.respCode} ${load.respMsg || ''}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
+  // 1. token 换 oneid（同时校验 token 有效性）
+  const oneidRes = await getOneidByToken(token);
+  if (!isOk(oneidRes)) {
+    const code = codeOf(oneidRes);
+    if (isInvalid(code)) {
+      return $.log(`token 已失效（${code} ${msgOf(oneidRes)}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
     }
-    return $.log(`获取活动信息失败：${load.respCode} ${load.respMsg || ''}`, 'error');
+    return $.log(`获取 oneid 失败：${code} ${msgOf(oneidRes)}`, 'error');
+  }
+  const oneid = String(oneidRes.data || '');
+  $.log(`🆔 oneid=${oneid || '-'}`);
+
+  // 2. token 换取用户与活动信息
+  const load = await loadActivity(token);
+  if (!isOk(load)) {
+    const code = codeOf(load);
+    if (isInvalid(code)) {
+      return $.log(`token 已失效（${code} ${msgOf(load)}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
+    }
+    return $.log(`获取活动信息失败：${code} ${msgOf(load)}`, 'error');
   }
 
   const info = load.data || {};
   const activity = info.activityDtoList?.[0]?.signActivity;
-  $.log(`👤 uid=${info.uid || '-'} aid=${info.aid || '-'} 会员等级=${info.ffpTier || '-'} 实名=${info.identifyStatus || '-'}`);
+  const identified = info.identifyStatus === true || info.identifyStatus === 'Y';
+  $.log(`👤 uid=${info.uid || '-'} aid=${info.aid || '-'} 会员等级=${info.ffpTier || '-'} 实名=${identified ? 'Y' : 'N'}`);
   $.log(`🎯 活动：${activity?.activityName || info.signActivityTitle || '-'}（ID=${activity?.activityId || '-'}）`);
 
-  if (activity?.needIdentify && info.identifyStatus !== 'Y') {
+  if (activity?.needIdentify && !identified) {
     $.log('⚠️ 该活动要求实名认证，当前账号可能未完成实名', 'warn');
   }
 
-  // 2. 查今日是否已签
+  // 3. 查今日是否已签
   const cal = await getCalendar(token);
-  if (isInvalid(cal.respCode)) {
-    return $.log(`token 已失效（${cal.respCode} ${cal.respMsg || ''}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
+  if (isInvalid(codeOf(cal))) {
+    return $.log(`token 已失效（${codeOf(cal)} ${msgOf(cal)}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
   }
-  if (cal.respCode === '0000') {
+  if (isOk(cal)) {
     const signed = cal.data?.dateList?.includes(today());
     if (signed) {
       $.log(`✅今日已签到，累计签到 ${cal.data?.totalActivitySignDay ?? '-'} 天`);
@@ -186,22 +236,26 @@ export async function signCheckIn(cfg: string) {
     }
     $.log(`📅今日未签到，累计签到 ${cal.data?.totalActivitySignDay ?? 0} 天`);
   } else {
-    $.log(`查询签到日历失败（${cal.respCode} ${cal.respMsg || ''}），尝试直接签到`, 'warn');
+    $.log(`查询签到日历失败（${codeOf(cal)} ${msgOf(cal)}），尝试直接签到`, 'warn');
   }
 
-  // 3. 执行签到
+  // 4. 执行签到
   const res = await joinSign(token);
-  if (isInvalid(res.respCode)) {
-    return $.log(`token 已失效（${res.respCode} ${res.respMsg || ''}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
+  const respCode = codeOf(res);
+  if (isInvalid(respCode)) {
+    return $.log(`token 已失效（${respCode} ${msgOf(res)}），请重新抓包更新 CSAIR_LOGIN_TOKEN`, 'error');
+  }
+  if (ALREADY_SIGNED_CODES.includes(respCode)) {
+    return $.log(`✅今日已签到：${msgOf(res)}`);
   }
 
   const code = String(res.data?.code || '');
-  if (res.respCode === '0000' && SIGN_SUCCESS_CODES.includes(code)) {
+  if (isOk(res) && SIGN_SUCCESS_CODES.includes(code)) {
     $.log(`✅签到成功${res.data?.result ? `：${res.data.result}` : ''}`);
     return;
   }
 
-  $.log(`签到失败：respCode=${res.respCode} code=${code} ${res.respMsg || res.data?.result || ''}`, 'error');
+  $.log(`签到失败：respCode=${respCode} code=${code} ${msgOf(res) || res.data?.result || ''}`, 'error');
 }
 
 if (require.main === module) $.init(signCheckIn, 'CSAIR_LOGIN_TOKEN').then(() => $.done());
