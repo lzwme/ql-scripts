@@ -1,14 +1,17 @@
 /*
  * @Author: renxia
  * @Date: 2026-12-25 13:53:00
- * @Description: AtomGit 成长中心每日签到与待领积分自动领取
+ * @Description: AtomGit 成长中心每日签到、每日任务与待领积分自动领取
 
  cron: 12 8 * * *
  环境变量：
-   ATOMGIT_TOKEN         必填，access_token。登录 https://atomgit.com，F12 -> Application
-                         -> Local Storage -> https://atomgit.com -> access_token
-   ATOMGIT_REFRESH_TOKEN 可选，refresh_token，token 失效时自动续期
-   ATOMGIT_COOKIE        可选，同一登录会话的 Cookie（POST 接口要求时填写）
+   ATOMGIT_TOKEN            必填，access_token。登录 https://atomgit.com，F12 -> Application
+                            -> Local Storage -> https://atomgit.com -> access_token
+   ATOMGIT_REFRESH_TOKEN    可选，refresh_token，token 失效时自动续期
+   ATOMGIT_COOKIE           可选，同一登录会话的 Cookie（浏览器行为任务需要时填写）
+   ATOMGIT_STAR_REPO_ID     可选，指定要 Star 的项目 ID；默认从首页热门项目中挑未 Star 的
+   ATOMGIT_UPDATE_REPO      可选，指定要更新的仓库路径，如 l513980209/lzw.me；默认取本人首个仓库
+   ATOMGIT_UPDATE_BRANCH    可选，更新仓库的目标分支，默认 main
  多账号用 & 或换行分隔；通知策略见 LZWME_QL_NOTIFY_TYPE
  */
 import { Env } from './utils';
@@ -16,6 +19,7 @@ import { Env } from './utils';
 const $ = new Env('AtomGit 每日签到');
 
 const API_BASE = 'https://web-api.atomgit.com';
+const SITE_BASE = 'https://atomgit.com';
 const TASK_API = `${API_BASE}/uc/api/v1/task`;
 const REFRESH_API = `${API_BASE}/uc/api/v1/user/token/refresh`;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0';
@@ -47,6 +51,15 @@ interface TasksResult {
   error_message?: string;
 }
 
+interface RepoItem {
+  id: number;
+  name: string;
+  namespace?: string;
+  path_with_namespace?: string | null;
+  default_branch?: string;
+  starred?: boolean;
+}
+
 let token = '';
 let refreshToken = '';
 let refreshed = false;
@@ -55,9 +68,15 @@ function setAuthHeaders(): void {
   $.req.setHeaders({
     Authorization: `Bearer ${token}`,
     Accept: 'application/json, text/plain, */*',
-    Origin: 'https://atomgit.com',
-    Referer: 'https://atomgit.com/setting/points',
+    Origin: SITE_BASE,
+    Referer: `${SITE_BASE}/setting/points`,
     'User-Agent': UA,
+    'X-Platform': 'web',
+    'X-App-Channel': 'gitcode-fe',
+    'X-Device-Type': 'web',
+    'X-App-Version': '0',
+    'X-Network-Type': 'WIFI',
+    'X-OS-Version': 'Windows',
     // Env.req 默认带 application/json；GET 空响应会触发 JSON 解析告警，POST 时再局部覆盖
     'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
     ...(process.env.ATOMGIT_COOKIE ? { Cookie: process.env.ATOMGIT_COOKIE } : {}),
@@ -93,11 +112,11 @@ async function tryRefresh(): Promise<boolean> {
 }
 
 /** 统一请求；鉴权失效时自动续期并重试一次 */
-async function api<T>(method: 'GET' | 'POST', path: string, body?: object): Promise<{ status: number; data: T }> {
+async function api<T>(method: 'GET' | 'POST', path: string, body?: object, headers?: Record<string, string>): Promise<{ status: number; data: T }> {
   const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
-  const run = () => $.req.request<T>(method, url, body, method === 'POST'
-    ? { headers: { 'Content-Type': 'application/json' } }
-    : undefined);
+  const run = () => $.req.request<T>(method, url, body, {
+    headers: { ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), ...headers },
+  });
   let res = await run();
   const status = res.response.statusCode || 0;
   if ((status === 400 || status === 401) && isAuthError(res.data) && !refreshed && refreshToken) {
@@ -108,6 +127,14 @@ async function api<T>(method: 'GET' | 'POST', path: string, body?: object): Prom
     }
   }
   return { status: res.response.statusCode || 0, data: res.data };
+}
+
+const pageHeaders = (uri: string, ref = `${SITE_BASE}/`) => ({ 'page-uri': uri, 'page-ref': ref });
+const isDone = (tasks: TaskItem[], id: number) => tasks.some(t => t.task_id === id && t.status !== 2);
+
+async function getDailyTasks(): Promise<TaskItem[]> {
+  const res = await api<TasksResult>('GET', `${TASK_API}/v2/uncompleted?limit=50`);
+  return res.status === 200 && Array.isArray(res.data?.daily_task) ? res.data.daily_task : [];
 }
 
 /** 从 unclaimed 响应中递归提取待领取的 task_id */
@@ -145,14 +172,141 @@ async function claimUnclaimed(): Promise<void> {
   }
 }
 
-async function reportDailyTasks(): Promise<void> {
-  const res = await api<TasksResult>('GET', `${TASK_API}/v2/uncompleted?limit=50`);
-  if (res.status !== 200 || !Array.isArray(res.data?.daily_task)) {
-    $.log(`查询每日任务失败：HTTP ${res.status} ${JSON.stringify(res.data || '')}`, 'warn');
+/** 62 每日 Star 一个项目 */
+async function doStarTask(): Promise<void> {
+  const fixed = Number(String(process.env.ATOMGIT_STAR_REPO_ID || '').trim());
+  let repoId = fixed;
+  if (!repoId) {
+    const res = await api<{ content?: RepoItem[] }>('GET', '/api/v1/search/nauth/home/indexHotProject');
+    const candidate = res.data?.content?.find(r => r.id && !r.starred);
+    repoId = candidate?.id || 0;
+  }
+  if (!repoId) {
+    $.log('未找到可 Star 的项目', 'warn');
     return;
   }
-  for (const task of res.data.daily_task) {
-    const done = task.status === 1;
+  const res = await api<unknown>('POST', `/api/v2/projects/${repoId}/star`, { repoId });
+  if (res.status === 200 && !isAuthError(res.data)) $.log(`已 Star 项目 ${repoId}`);
+  else $.log(`Star 项目 ${repoId} 失败：HTTP ${res.status} ${JSON.stringify(res.data || '')}`, 'warn');
+}
+
+/** 77 每日分享：生成邀请链接 + 复制邀请链接埋点 */
+async function doShareTask(): Promise<void> {
+  await api<unknown>('POST', `${API_BASE}/uc/api/v1/invite/generate`, {});
+  const res = await api<unknown>(
+    'POST',
+    '/api/v1/report?event_id=page_click',
+    { button_name: '常规邀请_复制邀请链接_PC' },
+    pageHeaders(`${SITE_BASE}/child-app/growth-center/?type=invite`, `${SITE_BASE}/setting/points`),
+  );
+  if (res.status === 200) $.log('每日分享已触发');
+  else $.log(`每日分享失败：HTTP ${res.status}`, 'warn');
+}
+
+/** JWT payload 中的用户名 */
+function jwtSub(jwt: string): string {
+  try {
+    const payload = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return String((JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { sub?: string }).sub || '');
+  } catch {
+    return '';
+  }
+}
+
+/** 60 每日更新项目：通过上传文件接口产生一次真实提交 */
+async function doUpdateRepoTask(): Promise<string> {
+  const username = jwtSub(token);
+  let repoPath = String(process.env.ATOMGIT_UPDATE_REPO || '').trim();
+  let repoId = 0;
+  if (!repoPath && username) {
+    const res = await api<{ content?: RepoItem[] }>('GET', `/api/v1/profile/${username}/created_projects`);
+    const repo = res.data?.content?.[0];
+    if (repo) {
+      repoId = repo.id;
+      repoPath = repo.path_with_namespace || repo.namespace || `${username}/${repo.name}`;
+    }
+  }
+  if (!repoPath) {
+    $.log('未找到可更新的仓库，请配置 ATOMGIT_UPDATE_REPO', 'warn');
+    return '';
+  }
+  const branch = String(process.env.ATOMGIT_UPDATE_BRANCH || 'main').trim();
+  if (!repoId) {
+    const info = await api<{ id?: number; default_branch?: string }>('GET', `/api/v2/projects/${encodeURIComponent(repoPath)}`);
+    repoId = Number(info.data?.id) || 0;
+  }
+  const form = new FormData();
+  form.append('files', new Blob([`AtomGit daily checkin ${new Date().toISOString().slice(0, 10)}\n`], { type: 'text/plain' }), 'atomgit-daily.txt');
+  form.append('branch', branch);
+  form.append('start_branch', '');
+  form.append('repoId', repoPath);
+  form.append('branch_name', branch);
+  form.append('base_file_path', '');
+  form.append('commit_message', 'chore: daily checkin');
+  form.append('author_email', '');
+  form.append('author_name', '');
+  form.append('is_signoff', 'false');
+  form.append('signoff_message', '');
+
+  const res = await fetch(`${SITE_BASE}/${repoPath}/uploads/files?v=aihub-repo`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Origin: SITE_BASE,
+      Referer: `${SITE_BASE}/${repoPath}`,
+      'User-Agent': UA,
+      ...(process.env.ATOMGIT_COOKIE ? { Cookie: process.env.ATOMGIT_COOKIE } : {}),
+    },
+    body: form,
+  });
+  if (res.ok) $.log(`已更新仓库 ${repoPath}（${branch}）`);
+  else $.log(`更新仓库 ${repoPath} 失败：HTTP ${res.status} ${(await res.text()).slice(0, 200)}`, 'warn');
+  return repoPath;
+}
+
+/** 59 每日查看热门/推荐项目：上报浏览事件；配置 Cookie 时同时访问页面 */
+async function doViewRecommendedTask(repoPath: string): Promise<boolean> {
+  const uri = `${SITE_BASE}/?p=seo`;
+  await api('POST', '/api/v1/report?event_id=score_task_go_to_complete', { task_id: 59 }, pageHeaders(`${SITE_BASE}/setting/points`));
+  await api('POST', '/api/v1/report?event_id=pageview', { http_code: 200 }, pageHeaders(uri));
+  if (repoPath) {
+    await api('POST', '/api/v1/report?event_id=pageview', { http_code: 200 }, pageHeaders(`${SITE_BASE}/${repoPath}`, uri));
+  }
+  if (process.env.ATOMGIT_COOKIE) {
+    for (const [url, ref] of [[uri, `${SITE_BASE}/`], ...(repoPath ? [[`${SITE_BASE}/${repoPath}`, uri]] : [])]) {
+      try {
+        await fetch(url, {
+          headers: { Cookie: process.env.ATOMGIT_COOKIE, 'User-Agent': UA, Accept: 'text/html', Referer: ref },
+        });
+      } catch { /* 忽略页面访问异常 */ }
+    }
+  }
+  return isDone(await getDailyTasks(), 59);
+}
+
+async function runDailyTasks(): Promise<void> {
+  const tasks = await getDailyTasks();
+  if (!tasks.length) {
+    $.log('获取每日任务清单失败，跳过行为任务', 'warn');
+    return;
+  }
+  if (!isDone(tasks, 62)) await doStarTask();
+  if (!isDone(tasks, 77)) await doShareTask();
+  const repoPath = isDone(tasks, 60) ? '' : await doUpdateRepoTask();
+  if (!isDone(tasks, 59)) {
+    const ok = await doViewRecommendedTask(repoPath);
+    if (!ok) $.log('任务 59（查看热门/推荐项目）需真实浏览器从推荐页点击进入项目详情页，纯 Token 无法稳定触发', 'warn');
+  }
+}
+
+async function reportDailyTasks(): Promise<void> {
+  const tasks = await getDailyTasks();
+  if (!tasks.length) {
+    $.log('查询每日任务失败', 'warn');
+    return;
+  }
+  for (const task of tasks) {
+    const done = task.status !== 2;
     $.log(`${done ? '✅' : '⬜'} ${task.cn_name || task.name}（+${task.score} 分，${task.current_count}/${task.need_count}）`);
   }
 }
@@ -183,6 +337,7 @@ async function start(rawToken: string): Promise<void> {
     }
   }
 
+  await runDailyTasks();
   await claimUnclaimed();
   await reportDailyTasks();
 }
