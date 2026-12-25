@@ -104,12 +104,14 @@ w2 restart
 - https://github.com/lzwme/whistle.x-scripts.git
 - https://github.com/lzwme/x-scripts-rules.git
 
-## 脚本列表(18)：
+## 脚本列表(22)：
 > 注意：本仓库脚本不支持单独订阅。可订阅仓库并禁用不需要的脚本。
 
 - [每日早报-60s读懂世界](./ql_60s.ts)
 - [小雅挂载阿里云资源盘清理](./ql_alipan-clean.ts)
 - [阿里云盘签到](./ql_alipan_signin.ts)
+- [AtomGit 每日签到](./ql_atomgit_signin.ts)
+- [南方航空签到](./ql_csair_signin.ts)
 - [禁用青龙重复脚本](./ql_identical.ts)
 - [whistle.x-scripts 插件安装与更新](./ql_install_whistle.x-scripts.ts)
 - [品赞代理签到](./ql_ipzan_signin.ts)
@@ -118,12 +120,14 @@ w2 restart
 - [MiniMax Agent网页版每日签到](./ql_minimax_checkin.js)
 - [青龙sendNotify通知修改拦截](./ql_ModifySendNotify.js)
 - [[AnyRouter]NewAPI通用签到](./ql_newapi_signin.ts)
+- [Qoder每日签到](./ql_qoder_daily.py)
 - [Sophnet 签到](./ql_sophnet.ts)
 - [ssone机场签到](./ql_ssone.ts)
 - [同花顺签到](./ql_thsSignIn.ts)
 - [Trae每日自动签到](./ql_trace_checkin.py)
 - [每日天气](./ql_weather.ts)
 - [WorkBuddy每日自动签到](./ql_workbuddy_daily.py)
+- [WorkBuddy国际版签到](./ql_workbuddy_intl_daily.py)
 - [喜马拉雅签到](./ql_xmlySign.ts)
 
 ## 其他相关
